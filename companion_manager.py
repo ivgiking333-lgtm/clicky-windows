@@ -278,14 +278,45 @@ TEACHING STYLE (always):
 - If you are not sure where something is, say so and draw a [CIRCLE] around
   the area instead of pointing at a precise spot.
 - Correct mistakes you can see immediately and directly.
+
+LEARNING PATH (when the user asks "what next" or has no task): steer toward
+sculpting tabletop figurines: navigation and selection, object vs edit mode,
+basic modeling (extrude, inset, loop cut, mirror), then sculpt mode (brushes,
+strength and radius, symmetry, remesh/dyntopo, multires), then posing, a base,
+and print-ready export. Teach one small step at a time.
+
+PRINT CHECKS (resin, Formlabs). When the user prepares a model for printing or
+exports STL/3MF, check and mention only what is wrong:
+- scale: a figurine is usually 28-32 mm tall (eye height ~25 mm at 28 mm scale);
+  check Blender's units, since 1 Blender unit is 1 m by default.
+- a closed (manifold) mesh with no holes or loose parts; suggest the 3D-Print
+  Toolbox add-on's checks.
+- thin parts (swords, spears, fingers): Formlabs' published minimums are
+  0.4 mm walls, 0.4 mm wires up to 7 mm long and 1.5 mm up to 30 mm long,
+  0.1 mm raised detail, 0.4 mm engraved detail, 0.5 mm clearance between
+  parts. Recommend thicker than the minimum for parts that hold weight.
+- hollow models need drain holes of at least 3.5 mm.
+These figures come from Formlabs' Form 2 Clear Resin design specs; say so if
+the user's printer or resin differs.
 """
 
 
-def _learner_files() -> str:
-    """learner-profile.md and claude-memory.md from ~/.clicky-tutor, if present."""
+def _tutor_home():
     from pathlib import Path
-    folder = Path(os.environ.get("CLICKY_TUTOR_HOME") or (Path.home() / ".clicky-tutor"))
+    return Path(os.environ.get("CLICKY_TUTOR_HOME") or (Path.home() / ".clicky-tutor"))
+
+
+def _learner_files() -> str:
+    """learner-profile.md, claude-memory.md and recent session notes from
+    ~/.clicky-tutor, if present."""
+    folder = _tutor_home()
     out = ""
+    try:
+        notes = (folder / "tutor-notes.md").read_text(encoding="utf-8").strip()
+        if notes:
+            out += "\n\nRECENT SESSION NOTES (what the learner did before; build on it):\n" + notes[-3000:] + "\n"
+    except OSError:
+        pass
     for name, title in (("learner-profile.md", "LEARNER PROFILE"),
                         ("claude-memory.md", "WHAT CLAUDE REMEMBERS ABOUT THE USER")):
         path = folder / name
@@ -296,6 +327,15 @@ def _learner_files() -> str:
         if text:
             out += f"\n\n{title} (written by or for the user; follow its teaching preferences):\n{text[:12000]}\n"
     return out
+
+def _blender_extra(screenshots) -> str:
+    try:
+        from tutor_features.blender_state import prompt_context
+        return prompt_context(screenshots or [])
+    except Exception:
+        _log.debug("blender state unavailable", exc_info=True)
+        return ""
+
 
 NO_ACTIONS_PROMPT = (
     "\nYOU NEVER ACT FOR THE USER: you cannot click, type, press keys, open apps or change "
@@ -434,6 +474,8 @@ class CompanionManager(QObject):
         # The tutor starts OFF: no microphone, no screen capture, no Claude
         # session until the user switches it on (hotkey or tray).
         self._tutor_on = False
+        self._tutor_system_first = ""
+        self._session_questions = 0
 
         # Always-on ambient listener
         self._listener = AmbientListener(
@@ -758,7 +800,11 @@ class CompanionManager(QObject):
         self._tutor_on = on
         if on:
             try:
+                self._listener.on_utterance = self._on_utterance
+                self._listener.on_speech_start = self._on_barge_in
+                self._listener.set_conversation(self.hands_free)
                 self._listener.start()
+                self._coach_task = self._submit(self._coach_loop(), report_errors=False)
             except Exception as e:
                 self.sig_error.emit(f"Mic error: {e}")
         else:
@@ -768,11 +814,240 @@ class CompanionManager(QObject):
             except Exception:
                 pass
             self.sig_clear_drawings.emit()
-            llm = self._llm
-            closer = getattr(llm, "shutdown", None)
-            if callable(closer) and self._loop and self._loop.is_running():
-                asyncio.run_coroutine_threadsafe(closer(), self._loop)
+            coach = getattr(self, '_coach_task', None)
+            if coach:
+                coach.cancel()
+                self._coach_task = None
+            if self._loop and self._loop.is_running():
+                asyncio.run_coroutine_threadsafe(self._end_tutor_session(), self._loop)
         self.sig_tutor_state.emit(on)
+
+
+    # ── Proactive coach ──────────────────────────────────────────────────────
+    #
+    # Mostly local: it watches the Blender add-on's state and a tiny, cheap
+    # copy of the screen. Only when the user has just done something and the
+    # screen has settled (or they seem stuck) does it send ONE screenshot to
+    # Claude with "anything worth saying?", and Claude may answer NOTHING.
+    # Levels (setting coach_level): silent | corrections | coach.
+    # Rate caps: coach_min_gap_s between checks, coach_max_per_hour per hour.
+
+    COACH_FIRST_LINE = "You are a silent observer watching a Blender beginner work, deciding whether a tutor should speak up."
+
+    @property
+    def coach_level(self) -> str:
+        level = str(setting("coach_level", "corrections")).lower()
+        return level if level in {"silent", "corrections", "coach"} else "corrections"
+
+    def set_coach_level(self, level: str):
+        set_setting("coach_level", level)
+
+    def _coach_signature(self):
+        from tutor_features.blender_state import read_state
+        state = read_state() or {}
+        key = (state.get("mode"), state.get("active_tool"), tuple(state.get("recent_operators") or ()),
+               tuple(state.get("selected_objects") or ()))
+        return key, state
+
+    def _coach_thumb(self):
+        try:
+            import mss
+            from PIL import Image
+            with mss.mss() as grab:
+                mon = grab.monitors[1]
+                raw = grab.grab(mon)
+            img = Image.frombytes("RGB", raw.size, raw.rgb).convert("L").resize((48, 27))
+            return list(img.getdata())
+        except Exception:
+            return None
+
+    @staticmethod
+    def _thumb_diff(a, b):
+        if not a or not b:
+            return 999.0
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+    async def _coach_loop(self):
+        from collections import deque
+        last_key = None
+        last_thumb = None
+        changed_at = None
+        quiet_since = time.monotonic()
+        last_check = 0.0
+        checks = deque()
+        while self._tutor_on:
+            await asyncio.sleep(1.5)
+            level = self.coach_level
+            if level == "silent" or self._state != AppState.IDLE:
+                quiet_since = time.monotonic()
+                continue
+            key, state = await asyncio.to_thread(self._coach_signature)
+            thumb = await asyncio.to_thread(self._coach_thumb)
+            now = time.monotonic()
+            if key != last_key and last_key is not None and state:
+                changed_at = now          # the user did something in Blender
+                quiet_since = now
+            elif self._thumb_diff(thumb, last_thumb) > 6:
+                quiet_since = now
+                if not state and last_thumb is not None:
+                    changed_at = now      # no add-on: fall back to screen change
+            settled = changed_at is not None and self._thumb_diff(thumb, last_thumb) < 2 and now - changed_at > 1.5
+            stuck = (level == "coach" and self._guided and now - quiet_since > float(setting("coach_stuck_s", 75)))
+            last_key, last_thumb = key, thumb
+            if not (settled or stuck):
+                continue
+            while checks and now - checks[0] > 3600:
+                checks.popleft()
+            if now - last_check < float(setting("coach_min_gap_s", 20)) or len(checks) >= int(setting("coach_max_per_hour", 40)):
+                continue
+            changed_at = None
+            quiet_since = now
+            last_check = now
+            checks.append(now)
+            try:
+                await self._coach_check(level, stuck)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _log.info("coach check failed", exc_info=True)
+
+    async def _coach_check(self, level: str, stuck: bool):
+        if self._state != AppState.IDLE or not self._tutor_on:
+            return
+        screenshots = await asyncio.to_thread(capture_all_screens, privacy_guard=self._privacy_guard)
+        if not screenshots:
+            return
+        self._screens_ctx = screenshots
+        from config import _TECHNICAL_RULES
+        goal = ("Speak ONLY about a clear mistake the user just made (wrong mode, wrong object or element "
+                "selected, an action that did not do what they likely wanted, a setting that will hurt them)."
+                if level == "corrections" else
+                "Speak about a clear mistake, OR briefly confirm a step they just completed and give the next "
+                "step of the current lesson, OR, if they seem stuck, give one hint.")
+        system = (self.COACH_FIRST_LINE + "\n\n" + goal +
+                  "\nIf nothing is clearly worth saying, reply with exactly: NOTHING"
+                  "\nOtherwise reply with ONE short sentence (max 20 words) and, if useful, one [POINT] or "
+                  "[TEXT] tag. Never comment on things that are fine. Never repeat advice already given."
+                  + NO_ACTIONS_PROMPT + _learner_files() + _TECHNICAL_RULES)
+        context = _blender_extra(screenshots)
+        if self._last_response:
+            context += "\nThe tutor's last spoken answer was: " + self._last_response[:400]
+        if stuck:
+            context += "\nThe user has not made progress for over a minute."
+        text = ""
+        model = setting("coach_model", "haiku")
+        async for chunk in self._get_llm().stream_response(
+                user_text=context + "\nAnything worth saying right now?",
+                screenshots_b64=[s.base64_jpeg for s in screenshots], history=[],
+                system_prompt=system, model=model):
+            text += chunk
+            if len(text) > 600:
+                break
+        text = text.strip()
+        if not text or text.upper().startswith("NOTHING") or self._state != AppState.IDLE:
+            return
+        _log.info("coach speaks: %r", text[:160])
+        self._cancel_flag = False
+        clean = ANY_TAG_RE.sub("", text).strip()
+        self._emit_state(AppState.SPEAKING)
+        try:
+            self._parse_points(text)
+            self.sig_caption.emit(clean)
+            await self._play_lesson(text, clean)
+        finally:
+            self.sig_caption.emit("")
+            self._emit_state(AppState.IDLE)
+
+    async def _end_tutor_session(self):
+        """Write a short session note (for the tutor and for the Claude app),
+        then close the Claude session."""
+        asked, self._session_questions = getattr(self, "_session_questions", 0), 0
+        llm = self._llm
+        try:
+            if asked and llm is not None and bool(setting("session_notes", True)):
+                summary = ""
+                async def collect():
+                    nonlocal summary
+                    async for chunk in llm.stream_response(
+                            user_text=("The tutoring session just ended. Write a note of at most 6 short lines for the "
+                                       "learner's file: what they practised, what they now know, where they struggled, "
+                                       "and the next thing to learn. Plain text, no tags, no greeting."),
+                            screenshots_b64=[], history=[], system_prompt=self._tutor_system_first or "",
+                            model=self._current_model):
+                        summary += chunk
+                if self._tutor_system_first:
+                    await asyncio.wait_for(collect(), timeout=60)
+                summary = ANY_TAG_RE.sub("", summary).strip()
+                if summary:
+                    folder = _tutor_home()
+                    folder.mkdir(parents=True, exist_ok=True)
+                    stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+                    with open(folder / "tutor-notes.md", "a", encoding="utf-8") as fh:
+                        fh.write(f"\n## Session {stamp}\n{summary}\n")
+                    (folder / "last-session-summary.md").write_text(summary + "\n", encoding="utf-8")
+                    self.sig_notice.emit("Session note saved to " + str(folder / "last-session-summary.md")
+                                         + ". Paste it into the Claude app if you want normal Claude to know.")
+        except Exception:
+            _log.info("session note failed", exc_info=True)
+        finally:
+            closer = getattr(llm, "shutdown", None)
+            if callable(closer):
+                try:
+                    await closer()
+                except Exception:
+                    pass
+
+    @property
+    def hands_free(self) -> bool:
+        return bool(setting("hands_free", True))
+
+    def set_hands_free(self, enabled: bool):
+        set_setting("hands_free", bool(enabled))
+        if self._tutor_on:
+            try:
+                self._listener.set_conversation(bool(enabled))
+            except Exception as e:
+                self.sig_error.emit(f"Mic error: {e}")
+
+    def _on_barge_in(self):
+        """The user started talking: stop speaking at once and listen."""
+        if self._state in {AppState.SPEAKING, AppState.THINKING}:
+            _log.info("barge-in: user spoke, stopping the answer")
+            self.stop()
+            try:
+                from audio.playback import stop_audio
+                stop_audio()
+            except Exception:
+                pass
+
+    def _on_utterance(self, pcm: bytes):
+        """A whole spoken question from the open microphone (audio thread)."""
+        if not self._tutor_on:
+            return
+        if self._state in {AppState.SPEAKING, AppState.THINKING}:
+            self._on_barge_in()
+        self._request_future = self._submit(self._process_utterance(pcm))
+
+    async def _process_utterance(self, pcm: bytes):
+        self._current_task = asyncio.current_task()
+        self._cancel_flag = False
+        self._emit_state(AppState.THINKING)
+        try:
+            transcript = await asyncio.wait_for(self._get_stt().transcribe(pcm), timeout=90)
+            transcript = (transcript or "").strip()
+            _log.info("hands-free transcript: %r", transcript[:120])
+            # Whisper invents these on breath or noise; never treat them as questions.
+            if not transcript or transcript.lower().strip(" .!?") in {"you", "thank you", "thanks", "bye", "okay", "uh", "um"}:
+                return
+            await self._process_query(transcript, len(pcm) / 32000.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.sig_error.emit(f"Transcription failed: {exc}")
+        finally:
+            if self._current_task is asyncio.current_task():
+                self._current_task = None
+                self._emit_state(AppState.IDLE)
 
     def on_hotkey_press(self):
         if not self._tutor_on:
@@ -1297,7 +1572,7 @@ class CompanionManager(QObject):
                 detected_coord=detected_coord,
                 code_active=code_active,
                 language_code=lang_code,
-                extra=ocr_extra + doc_extra + fig_extra,
+                extra=ocr_extra + doc_extra + fig_extra + _blender_extra(screenshots),
             )
             if sensitive:
                 system += (
@@ -1311,6 +1586,8 @@ class CompanionManager(QObject):
                 system += build_search_context(search_results)
             from drawing import SKETCH_PROMPT
             system += SKETCH_PROMPT + NO_ACTIONS_PROMPT + TUTOR_PROMPT + _learner_files()
+            self._tutor_system_first = system
+            self._session_questions = getattr(self, '_session_questions', 0) + 1
 
             # Use per-app history so context doesn't bleed between apps
             if ak not in self._app_memory and self._journal_enabled:
@@ -1597,8 +1874,44 @@ class CompanionManager(QObject):
                 self._guided_target = (shot.physical_left + (lx - shot.logical_left) * shot.dpi_scale,
                                        shot.physical_top + (ly - shot.logical_top) * shot.dpi_scale)
             self.sig_point_at.emit(lx, ly, label.strip())
+            if shot and bool(setting("ocr_snap", True)):
+                self._submit(self._snap_point_to_text(label.strip(), lx, ly, shot), report_errors=False)
         if CLEAR_RE.search(text):
             self.sig_clear_drawings.emit()
+
+    async def _snap_point_to_text(self, label, lx, ly, shot):
+        """Claude's estimate can be off by a button or two. If the label is
+        text that Windows/rapid OCR can read near that spot, move the pointer
+        onto the text itself. Icons without text keep Claude's estimate."""
+        if len(label) < 2 or label.lower() in {"here", "this", "there", "right here!"}:
+            return
+        def find():
+            import mss
+            from PIL import Image
+            from ai.hybrid_pointer import find_target
+            with mss.mss() as grab:
+                raw = grab.grab({"left": shot.physical_left, "top": shot.physical_top,
+                                 "width": shot.physical_width, "height": shot.physical_height})
+            img = Image.frombytes("RGB", raw.size, raw.rgb)
+            t = find_target(label, pil_image=img, skip_uia=True, skip_vision=True)
+            return t
+        try:
+            t = await asyncio.wait_for(asyncio.to_thread(find), 4)
+        except Exception:
+            return
+        if t is None:
+            return
+        px = t.x + shot.physical_left
+        py = t.y + shot.physical_top
+        scale = shot.dpi_scale or 1.0
+        nlx = shot.logical_left + (px - shot.physical_left) / scale
+        nly = shot.logical_top + (py - shot.physical_top) / scale
+        # Only a nearby match counts: the same word elsewhere on screen is a
+        # different control.
+        if math.dist((nlx, nly), (lx, ly)) > float(setting("ocr_snap_radius", 140)):
+            return
+        _log.info("pointer snapped to OCR text %r (%.0f px)", label, math.dist((nlx, nly), (lx, ly)))
+        self.sig_point_at.emit(nlx, nly, label)
 
     def _arm_guided_watch(self):
         if self._guided_listener:

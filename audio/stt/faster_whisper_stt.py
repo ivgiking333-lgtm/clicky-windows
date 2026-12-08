@@ -29,19 +29,36 @@ def wav_to_whisper_input(wav_bytes: bytes):
     return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def _model_name(device: str) -> str:
+    """On the GPU the accurate large-v3-turbo model costs well under a second;
+    on CPU it would be too slow, so CPU keeps the configured small model."""
+    import os
+    if os.getenv("WHISPER_MODEL"):
+        return cfg.whisper_model
+    return "large-v3-turbo" if device == "cuda" else cfg.whisper_model
+
+
 def _get_model():
     global _model_cache
     if _model_cache is None:
         from faster_whisper import WhisperModel
-        # compute_type="int8" runs on CPU without CUDA; use "float16" if GPU available
-        _model_cache = WhisperModel(cfg.whisper_model, device="cpu", compute_type="int8")
+        from audio.stt.gpu import whisper_device
+        device, compute = whisper_device()
+        _model_cache = WhisperModel(_model_name(device), device=device, compute_type=compute)
     return _model_cache
+
+
+def _reset_to_cpu():
+    global _model_cache
+    from audio.stt.gpu import fall_back_to_cpu
+    fall_back_to_cpu()
+    _model_cache = None
 
 
 class FasterWhisperSTT(BaseSTT):
     """
     Local, offline speech-to-text using faster-whisper.
-    No API key required. Runs entirely on CPU.
+    No API key required. Runs on the GPU when CUDA works, else on the CPU.
     Model is loaded once and cached.
     """
 
@@ -52,9 +69,18 @@ class FasterWhisperSTT(BaseSTT):
         return await loop.run_in_executor(None, self._run, wav_bytes)
 
     def _run(self, wav_bytes: bytes) -> str:
-        model = _get_model()
         lang = cfg.whisper_language or None  # None = auto-detect
-        segments, _ = model.transcribe(
-            wav_to_whisper_input(wav_bytes), beam_size=5, language=lang,
-        )
-        return " ".join(s.text.strip() for s in segments).strip()
+        audio = wav_to_whisper_input(wav_bytes)
+        for attempt in range(2):
+            model = _get_model()
+            try:
+                segments, _ = model.transcribe(audio, beam_size=5, language=lang)
+                return " ".join(s.text.strip() for s in segments).strip()
+            except RuntimeError as exc:
+                # A missing CUDA DLL only shows up here, at first use. Fall back
+                # to the CPU once instead of failing every question.
+                from audio.stt.gpu import whisper_device
+                if attempt or whisper_device()[0] != "cuda":
+                    raise
+                _reset_to_cpu()
+        return ""

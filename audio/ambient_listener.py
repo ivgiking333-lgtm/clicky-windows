@@ -32,6 +32,11 @@ MIN_SPEECH_BLOCKS  = 3               # ~90ms of speech to start a segment
 SILENCE_BLOCKS_END = 20              # ~600ms of silence ends a segment
 MAX_SEGMENT_BLOCKS = 120             # ~3.6s max wake-word segment
 PRE_ROLL_BLOCKS    = 18              # ~540ms of pre-roll for the wake word
+# Hands-free conversation mode: whole questions, not wake words.
+CONV_SILENCE_END   = 27              # ~800ms of silence ends a question
+CONV_MAX_BLOCKS    = 1000            # ~30s max question
+CONV_MIN_BLOCKS    = 12              # ~360ms: shorter blips (coughs, clicks) are dropped
+BARGE_IN_BLOCKS    = 8               # ~240ms of speech interrupts the tutor's voice
 
 # Wake phrases — whisper tiny often mis-transcribes "clicky" so we cover variants
 WAKE_WORDS = (
@@ -92,6 +97,15 @@ class AmbientListener:
 
         # Enable/disable toggle
         self._wake_word_enabled = True
+
+        # Hands-free conversation: every spoken question is delivered whole
+        # to on_utterance; on_speech_start fires early so the tutor can stop
+        # talking the moment the user starts (barge-in).
+        self._conversation = False
+        self.on_utterance: Optional[Callable[[bytes], None]] = None
+        self.on_speech_start: Optional[Callable[[], None]] = None
+        self._barge_fired = False
+        self._noise_floor = ENERGY_THRESHOLD / 2
 
     # ── Public API ────────────────────────────────────────────────────────────
 
@@ -166,6 +180,16 @@ class AmbientListener:
             self._close_stream()
         return pcm
 
+    def set_conversation(self, enabled: bool) -> None:
+        """Open microphone with voice detection, no hotkey or wake word."""
+        self._conversation = bool(enabled)
+        self._reset_segment()
+        self.set_ambient(self._conversation)
+
+    @property
+    def conversation(self) -> bool:
+        return self._conversation
+
     def set_wake_word_enabled(self, enabled: bool):
         self._wake_word_enabled = enabled
 
@@ -213,6 +237,10 @@ class AmbientListener:
                 sink(data)
             return
 
+        if self._conversation:
+            self._conversation_block(pcm_int16, rms)
+            return
+
         # Standby: VAD-based segment capture for wake-word
         if not self._wake_word_enabled:
             return
@@ -254,7 +282,47 @@ class AmbientListener:
             self._reset_segment()
             self._dispatch_wake_check(seg)
 
+    def _conversation_block(self, pcm_int16, rms: float):
+        # Adaptive threshold: speech must stand clearly above the room's
+        # recent noise floor, and above the fixed minimum.
+        if not self._in_segment and self._seg_speech_blocks == 0:
+            self._noise_floor = 0.95 * self._noise_floor + 0.05 * rms
+        threshold = max(ENERGY_THRESHOLD, self._noise_floor * 3.0)
+        is_speech = rms > threshold
+        self._preroll.append(pcm_int16.copy())
+        if len(self._preroll) > PRE_ROLL_BLOCKS:
+            self._preroll.pop(0)
+        if not self._in_segment:
+            if is_speech:
+                self._seg_speech_blocks += 1
+                if self._seg_speech_blocks >= MIN_SPEECH_BLOCKS:
+                    self._in_segment = True
+                    self._seg_buffer = list(self._preroll)
+            else:
+                self._seg_speech_blocks = 0
+            return
+        self._seg_buffer.append(pcm_int16.copy())
+        if is_speech:
+            self._seg_silence_blocks = 0
+            self._seg_speech_blocks += 1
+            if not self._barge_fired and self._seg_speech_blocks >= BARGE_IN_BLOCKS:
+                self._barge_fired = True
+                if self.on_speech_start:
+                    try:
+                        self.on_speech_start()
+                    except Exception:
+                        pass
+        else:
+            self._seg_silence_blocks += 1
+        if self._seg_silence_blocks >= CONV_SILENCE_END or len(self._seg_buffer) >= CONV_MAX_BLOCKS:
+            speech = self._seg_speech_blocks
+            seg = np.concatenate(self._seg_buffer).astype(np.int16).tobytes()
+            self._reset_segment()
+            if speech >= CONV_MIN_BLOCKS and self.on_utterance:
+                threading.Thread(target=self.on_utterance, args=(seg,), daemon=True).start()
+
     def _reset_segment(self):
+        self._barge_fired = False
         self._seg_buffer = []
         self._seg_speech_blocks = 0
         self._seg_silence_blocks = 0

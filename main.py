@@ -548,6 +548,8 @@ def main():
     tutor_shortcut = TutorShortcut()
     tutor_shortcut.toggle.connect(manager.toggle_tutor)
     tray.on_toggle_tutor.connect(manager.toggle_tutor)
+    tray.on_toggle_hands_free.connect(manager.set_hands_free)
+    tray.on_set_coach_level.connect(manager.set_coach_level)
     _tutor_hotkey = [None]
     def _on_tutor_state(on):
         tutor_dot.set_on(on)
@@ -558,8 +560,12 @@ def main():
             except OSError:
                 pass
         tray.set_tutor_on(on)
-        tray.show_notification("Tutor", "On: listening when you press the talk key, and seeing the screen." if on
-                               else "Off: no microphone, no screen capture.")
+        if on:
+            msg = ("On: open microphone, just talk. It sees the screen." if manager.hands_free
+                   else "On: hold the talk key to ask. It sees the screen.")
+        else:
+            msg = "Off: no microphone, no screen capture."
+        tray.show_notification("Tutor", msg)
     manager.sig_tutor_state.connect(_on_tutor_state)
     def _install_shortcuts():
         from storage import setting

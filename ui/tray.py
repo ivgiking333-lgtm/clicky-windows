@@ -30,6 +30,8 @@ class TrayManager(QObject):
     on_hide_panel         = pyqtSignal()
     on_quit               = pyqtSignal()
     on_toggle_tutor       = pyqtSignal()
+    on_toggle_hands_free  = pyqtSignal(bool)
+    on_set_coach_level    = pyqtSignal(str)
     on_toggle_search      = pyqtSignal(bool)
     on_toggle_wake_word   = pyqtSignal(bool)
     on_toggle_slow_mode   = pyqtSignal(bool)
@@ -123,6 +125,20 @@ class TrayManager(QObject):
         tutor_action.setCheckable(True)
         tutor_action.setChecked(getattr(self, '_tutor_on', False))
         tutor_action.triggered.connect(lambda _checked: self.on_toggle_tutor.emit())
+        from storage import setting as _setting
+        hf = menu.addAction("Hands-free (open microphone)")
+        hf.setCheckable(True)
+        hf.setChecked(bool(_setting('hands_free', True)))
+        hf.triggered.connect(self.on_toggle_hands_free.emit)
+        coach_menu = menu.addMenu("Coach")
+        current = str(_setting('coach_level', 'corrections'))
+        for key, title in (("silent", "Silent: answers only when asked"),
+                           ("corrections", "Corrections only"),
+                           ("coach", "Full coach")):
+            act = coach_menu.addAction(title)
+            act.setCheckable(True)
+            act.setChecked(current == key)
+            act.triggered.connect(lambda _c, k=key: (self.on_set_coach_level.emit(k), self._build_menu()))
         menu.addSeparator()
 
         show_action = menu.addAction("Show Panel")
