@@ -539,6 +539,28 @@ def main():
         show = pyqtSignal()
     chat_shortcut = ChatShortcut()
     chat_shortcut.show.connect(panel.show)
+
+    # ── Tutor on/off: hotkey, tray item and the on-screen dot ────────────────
+    from ui.tutor_indicator import TutorIndicator
+    tutor_dot = TutorIndicator()
+    class TutorShortcut(QObject):
+        toggle = pyqtSignal()
+    tutor_shortcut = TutorShortcut()
+    tutor_shortcut.toggle.connect(manager.toggle_tutor)
+    tray.on_toggle_tutor.connect(manager.toggle_tutor)
+    _tutor_hotkey = [None]
+    def _on_tutor_state(on):
+        tutor_dot.set_on(on)
+        if on:
+            try:
+                from screen.privacy import exclude_window
+                exclude_window(tutor_dot)
+            except OSError:
+                pass
+        tray.set_tutor_on(on)
+        tray.show_notification("Tutor", "On: listening when you press the talk key, and seeing the screen." if on
+                               else "Off: no microphone, no screen capture.")
+    manager.sig_tutor_state.connect(_on_tutor_state)
     def _install_shortcuts():
         from storage import setting
         import keyboard
@@ -552,6 +574,9 @@ def main():
             shortcut.start()
             _shortcuts.append(shortcut)
         _text_shortcut[0] = keyboard.add_hotkey(setting('text_hotkey','ctrl+alt+t'),chat_shortcut.show.emit)
+        if _tutor_hotkey[0] is not None:
+            keyboard.remove_hotkey(_tutor_hotkey[0])
+        _tutor_hotkey[0] = keyboard.add_hotkey(setting('tutor_toggle_hotkey','ctrl+alt+shift+t'),tutor_shortcut.toggle.emit)
     settings_window.shortcuts_changed.connect(_install_shortcuts)
     _install_shortcuts()
 
@@ -569,6 +594,7 @@ def main():
             manager.sig_error.emit(f"Could not exclude Clicky's window from screen capture: {exc}")
     # Panel is hidden by default — user can open it from the tray menu if needed
     manager.start()        # begin ambient mic + wake-word scanning
+    tray.set_tutor_on(manager.tutor_on)   # starts OFF: grey icon, no dot
     app.aboutToQuit.connect(manager.shutdown)
 
     providers = cfg.describe()

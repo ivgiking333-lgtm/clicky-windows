@@ -9,6 +9,7 @@ Orchestrates:
 import asyncio
 import logging
 import math
+import os
 import re
 import threading
 import time
@@ -261,6 +262,41 @@ POINT_TRIGGER_RE = re.compile(
 )
 
 
+
+TUTOR_PROMPT = """
+
+TEACHING STYLE (always):
+- Speak at most two short sentences per answer. The user can ask for more.
+- Show the HOW, say the WHY. Put the action on screen: point at the control
+  with [POINT], and when the action is a key or mouse gesture, also write it
+  as a caption next to the pointer with [TEXT:x,y:Tab, then E:yellow:l]
+  (x,y a little below or beside the POINT). Spoken words give one sentence of
+  reason, not a repeat of the caption.
+- Trust the screen. If the screenshot disagrees with what you expected (a
+  different mode, editor, menu or version), say so plainly in one short
+  sentence and answer from what is actually visible.
+- If you are not sure where something is, say so and draw a [CIRCLE] around
+  the area instead of pointing at a precise spot.
+- Correct mistakes you can see immediately and directly.
+"""
+
+
+def _learner_files() -> str:
+    """learner-profile.md and claude-memory.md from ~/.clicky-tutor, if present."""
+    from pathlib import Path
+    folder = Path(os.environ.get("CLICKY_TUTOR_HOME") or (Path.home() / ".clicky-tutor"))
+    out = ""
+    for name, title in (("learner-profile.md", "LEARNER PROFILE"),
+                        ("claude-memory.md", "WHAT CLAUDE REMEMBERS ABOUT THE USER")):
+        path = folder / name
+        try:
+            text = path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if text:
+            out += f"\n\n{title} (written by or for the user; follow its teaching preferences):\n{text[:12000]}\n"
+    return out
+
 NO_ACTIONS_PROMPT = (
     "\nYOU NEVER ACT FOR THE USER: you cannot click, type, press keys, open apps or change "
     "anything. You only speak, point and draw. When a step is needed, tell the user what to "
@@ -297,6 +333,7 @@ class CompanionManager(QObject):
     sig_turn_started        = pyqtSignal(str)
     sig_caption             = pyqtSignal(str)
     sig_scene               = pyqtSignal(dict)
+    sig_tutor_state         = pyqtSignal(bool)        # tutor switched on/off
     sig_dictation_ready     = pyqtSignal(str, dict)
     sig_external_result     = pyqtSignal(str)
     sig_collab_message      = pyqtSignal(dict)
@@ -394,6 +431,10 @@ class CompanionManager(QObject):
         except Exception:
             pass
 
+        # The tutor starts OFF: no microphone, no screen capture, no Claude
+        # session until the user switches it on (hotkey or tray).
+        self._tutor_on = False
+
         # Always-on ambient listener
         self._listener = AmbientListener(
             on_level=self._handle_level,
@@ -414,10 +455,11 @@ class CompanionManager(QObject):
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
     def start(self):
-        try:
-            self._listener.start()
-        except Exception as e:
-            self.sig_error.emit(f"Mic error: {e}")
+        if self._tutor_on:
+            try:
+                self._listener.start()
+            except Exception as e:
+                self.sig_error.emit(f"Mic error: {e}")
         # Sleep/wake watchdog — restarts mic + loop after system resume
         self._start_sleep_watchdog()
         # On startup, refresh any stale model cache in the background.
@@ -553,7 +595,8 @@ class CompanionManager(QObject):
             pass
         time.sleep(1.0)   # give Windows audio stack time to reinit
         try:
-            self._listener.start()
+            if self._tutor_on:
+                self._listener.start()
         except Exception as e:
             self.sig_error.emit(f"Mic restart after sleep failed: {e}")
 
@@ -631,7 +674,10 @@ class CompanionManager(QObject):
     def _get_llm(self) -> BaseLLMProvider:
         if self._llm is None:
             provider = cfg.llm_provider()
-            if provider == "claude":
+            if provider == "claude_code":
+                from ai.claude_code_provider import ClaudeCodeProvider
+                self._llm = ClaudeCodeProvider()
+            elif provider == "claude":
                 from ai.claude_provider import ClaudeProvider
                 self._llm = ClaudeProvider()
             elif provider == "openai":
@@ -694,7 +740,44 @@ class CompanionManager(QObject):
 
     # ── Input sources ─────────────────────────────────────────────────────────
 
+    # ── Tutor on/off ────────────────────────────────────────────────────────
+
+    @property
+    def tutor_on(self) -> bool:
+        return self._tutor_on
+
+    def toggle_tutor(self):
+        self.set_tutor_on(not self._tutor_on)
+
+    def set_tutor_on(self, on: bool):
+        """Off means: no microphone, no screen capture, no Claude session."""
+        on = bool(on)
+        if on == self._tutor_on:
+            self.sig_tutor_state.emit(on)
+            return
+        self._tutor_on = on
+        if on:
+            try:
+                self._listener.start()
+            except Exception as e:
+                self.sig_error.emit(f"Mic error: {e}")
+        else:
+            self.stop()
+            try:
+                self._listener.stop()
+            except Exception:
+                pass
+            self.sig_clear_drawings.emit()
+            llm = self._llm
+            closer = getattr(llm, "shutdown", None)
+            if callable(closer) and self._loop and self._loop.is_running():
+                asyncio.run_coroutine_threadsafe(closer(), self._loop)
+        self.sig_tutor_state.emit(on)
+
     def on_hotkey_press(self):
+        if not self._tutor_on:
+            self.sig_notice.emit("The tutor is off. Switch it on first.")
+            return
         if self._state in {AppState.THINKING, AppState.SPEAKING}:
             self.stop()
         if not self._claim_begin():
@@ -718,6 +801,8 @@ class CompanionManager(QObject):
 
     def _handle_wake(self):
         """Triggered from ambient listener when wake-word is detected."""
+        if not self._tutor_on:
+            return
         if not self._claim_begin():
             return
         self._begin_capture()
@@ -931,6 +1016,9 @@ class CompanionManager(QObject):
         self.on_hotkey_press()
 
     async def _process_query(self, transcript: str, audio_seconds: float = 0):
+        if not self._tutor_on:
+            self.sig_notice.emit("The tutor is off, so it cannot see the screen. Switch it on first.")
+            return
         self._current_task = asyncio.current_task()
         self._cancel_flag = False
         self._emit_state(AppState.THINKING)
@@ -1117,8 +1205,11 @@ class CompanionManager(QObject):
                         screen_index=shot.index,
                         user_question=transcript,
                     ))
-                else:
-                    # Path B — Universal grid locator (any vision LLM)
+                elif cfg.llm_provider() != "claude_code":
+                    # Path B — Universal grid locator (any vision LLM).
+                    # Skipped for Claude Code in Milestone 1: Claude's own
+                    # [POINT] estimate is measured on its own first, and two
+                    # extra Claude calls per question would double the wait.
                     try:
                         from ai.universal_locator import detect_element_universal
                         llm = self._get_llm()
@@ -1219,7 +1310,7 @@ class CompanionManager(QObject):
                 from ai.web_search import build_search_context
                 system += build_search_context(search_results)
             from drawing import SKETCH_PROMPT
-            system += SKETCH_PROMPT + NO_ACTIONS_PROMPT
+            system += SKETCH_PROMPT + NO_ACTIONS_PROMPT + TUTOR_PROMPT + _learner_files()
 
             # Use per-app history so context doesn't bleed between apps
             if ak not in self._app_memory and self._journal_enabled:

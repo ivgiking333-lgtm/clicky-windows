@@ -29,6 +29,7 @@ class TrayManager(QObject):
     on_show_panel         = pyqtSignal()
     on_hide_panel         = pyqtSignal()
     on_quit               = pyqtSignal()
+    on_toggle_tutor       = pyqtSignal()
     on_toggle_search      = pyqtSignal(bool)
     on_toggle_wake_word   = pyqtSignal(bool)
     on_toggle_slow_mode   = pyqtSignal(bool)
@@ -64,6 +65,7 @@ class TrayManager(QObject):
 
         # Icons MUST be created after QApplication exists
         self._icons = {
+            "off":       _make_tray_icon(QColor(60, 60, 60)),
             "idle":      _make_tray_icon(QColor(80, 80, 120)),
             "listening": _make_tray_icon(QColor(50, 200, 100)),
             "thinking":  _make_tray_icon(QColor(0, 120, 255)),
@@ -115,6 +117,12 @@ class TrayManager(QObject):
             f"LLM: {providers['llm']}  |  STT: {providers['stt']}  |  TTS: {providers['tts']}"
         )
         info.setEnabled(False)
+        menu.addSeparator()
+
+        tutor_action = menu.addAction("Tutor on")
+        tutor_action.setCheckable(True)
+        tutor_action.setChecked(getattr(self, '_tutor_on', False))
+        tutor_action.triggered.connect(lambda _checked: self.on_toggle_tutor.emit())
         menu.addSeparator()
 
         show_action = menu.addAction("Show Panel")
@@ -579,7 +587,15 @@ class TrayManager(QObject):
         self.rebuild_menu()
 
     def set_state_icon(self, state: str):
+        if not getattr(self, '_tutor_on', False):
+            state = 'off'
         self._tray.setIcon(self._icons.get(state, self._icons["idle"]))
+
+    def set_tutor_on(self, on: bool):
+        self._tutor_on = bool(on)
+        self._tray.setToolTip('Tutor ON: microphone and screen in use' if on else 'Tutor OFF: no microphone, no screen capture')
+        self.set_state_icon('idle')
+        self._build_menu()
 
     def rebuild_menu(self):
         """Rebuild so the Model submenu reflects the newly-active provider."""

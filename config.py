@@ -229,6 +229,8 @@ class Config:
         override = os.environ.get("CLICKY_ACTIVE_LLM", "").strip().lower()
         if override in self.available_llm_providers():
             return override
+        if self.claude_code_available():
+            return "claude_code"
         if self.anthropic_api_key:
             return "claude"
         if self.openai_api_key:
@@ -243,9 +245,19 @@ class Config:
             return "gemini"
         return "ollama"
 
+    def claude_code_available(self) -> bool:
+        """Claude Code installed: the tutor uses the user's own plan login."""
+        try:
+            from ai.claude_code_provider import find_claude
+            return find_claude() is not None
+        except Exception:
+            return False
+
     def available_llm_providers(self) -> list[str]:
         """All providers the user can switch to right now."""
         out = []
+        if self.claude_code_available():
+            out.append("claude_code")
         if self.anthropic_api_key:
             out.append("claude")
         if self.openai_api_key:
