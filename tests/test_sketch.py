@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from drawing import validate_scene, example_scene, expression, wireframe
-from drive import validate_plan, DriveController
 from response_blocks import ResponseBlocks
 from audio.narration import SentenceBuffer
 
@@ -24,20 +23,6 @@ def test_math_and_mesh():
     assert validate_scene(example_scene())["version"] == 1
 
 
-@pytest.mark.parametrize("bad", [
-    {"kind": "shell", "command": "anything"},
-    {"kind": "click", "x": -1, "y": 50},
-    {"kind": "click", "x": float('nan'), "y": 50},
-    {"kind": "press", "keys": ["win", "l"]},
-    {"kind": "type", "text": "hello\n"},
-    {"kind": "wait", "seconds": 100},
-    {"kind": "drag", "x": 10, "y": 10},
-])
-def test_drive_validates_entire_plan_before_input(bad):
-    with pytest.raises(ValueError):
-        validate_plan({"title": "Task", "actions": [{"kind": "click", "x": 5, "y": 5}, bad]})
-
-
 def test_split_structured_response_never_speaks_json():
     source = 'Here is a cube.\n```clicky-scene\n' + json.dumps(example_scene()) + '\n```\nTry dragging it.'
     parser, visible, blocks = ResponseBlocks(), [], []
@@ -50,9 +35,9 @@ def test_split_structured_response_never_speaks_json():
     assert len(blocks) == 1 and blocks[0][0] == "scene"
 
 
-def test_incomplete_drive_is_refused():
+def test_incomplete_scene_is_refused():
     parser = ResponseBlocks()
-    parser.feed('```clicky-drive\n{"title":"unfinished"')
+    parser.feed('```clicky-scene\n{"version":1')
     with pytest.raises(ValueError):
         parser.finish()
 
@@ -78,30 +63,3 @@ def test_native_canvas_renders_and_rotates(qt_app, tmp_path):
     board.close()
 
 
-def test_drive_cancel_releases_held_mouse(monkeypatch):
-    import tutor
-    monkeypatch.setattr(tutor, "active_window_title", lambda: "Notepad")
-    drive = DriveController()
-    class Mouse:
-        def __init__(self):
-            self._position = (0, 0)
-            self.held, self.released = [], []
-        @property
-        def position(self):
-            return self._position
-        @position.setter
-        def position(self, value):
-            self._position = value
-            if self.held:
-                drive.stop()
-        def press(self, button):
-            self.held.append(button)
-        def release(self, button):
-            self.released.append(button)
-            self.held.remove(button)
-    mouse = Mouse()
-    plan = validate_plan({"title":"drag", "actions":[{"kind":"drag","x":0,"y":0,"to_x":500,"to_y":500}]})
-    shot = SimpleNamespace(physical_left=0, physical_top=0, physical_width=1000, physical_height=1000)
-    with pytest.raises(asyncio.CancelledError):
-        asyncio.run(drive.run(plan, shot, mouse=mouse, keyboard=object()))
-    assert not mouse.held and mouse.released

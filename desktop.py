@@ -1,4 +1,4 @@
-"""Small Windows focus helpers shared by dictation and Drive."""
+"""Small Windows focus helpers."""
 import ctypes
 import os
 from ctypes import wintypes

@@ -49,8 +49,6 @@ class TrayManager(QObject):
     on_record_stop        = pyqtSignal()
     on_collab_start       = pyqtSignal()
     on_collab_join        = pyqtSignal()
-    on_workflow_start     = pyqtSignal()
-    on_workflow_stop      = pyqtSignal()
     on_journal_open       = pyqtSignal()
     on_attach_doc         = pyqtSignal()
     on_run_setup          = pyqtSignal()
@@ -251,13 +249,6 @@ class TrayManager(QObject):
         else:
             start_rec = rec_menu.addAction("Start recording")
             start_rec.triggered.connect(self.on_record_start)
-
-        # ── Workflow capture ──
-        wf_menu = menu.addMenu("Workflow Capture")
-        wf_start = wf_menu.addAction("Start capturing my clicks")
-        wf_start.triggered.connect(self.on_workflow_start)
-        wf_stop  = wf_menu.addAction("Stop + send to Clicky")
-        wf_stop.triggered.connect(self.on_workflow_stop)
 
         # ── Live collaboration ──
         # NOTE: WebRTC signalling server isn't shipped yet, so this whole

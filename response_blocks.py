@@ -3,7 +3,7 @@ import json
 
 
 class ResponseBlocks:
-    MARKERS = {"```clicky-scene": "scene", "```clicky-drive": "drive", "```clicky-browser": "browser", "```clicky-tool": "tool"}
+    MARKERS = {"```clicky-scene": "scene"}
 
     def __init__(self):
         self.pending = ""
@@ -36,6 +36,6 @@ class ResponseBlocks:
 
     def finish(self):
         if self.kind:
-            raise ValueError("Incomplete Sketch/Drive block; no actions were executed")
+            raise ValueError("Incomplete Sketch block")
         pending, self.pending = self.pending, ""
         return pending

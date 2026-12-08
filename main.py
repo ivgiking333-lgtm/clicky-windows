@@ -203,12 +203,6 @@ def main():
     from ui.connections_window import ConnectionsWindow
     connections_window = ConnectionsWindow(manager)
     settings_window.open_connections.connect(connections_window.show)
-    def _review_external(proposal):
-        import json
-        from PyQt6.QtWidgets import QMessageBox
-        if QMessageBox.question(panel,"Review Clicky connected request",json.dumps(proposal,ensure_ascii=False,indent=2)[:10000]+"\n\nAllow this request? It may read or change data in your connected browser/app.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
-            manager._submit(manager.run_external(proposal))
-    manager.sig_external_request.connect(_review_external)
     manager.sig_external_result.connect(connections_window.result_ready.emit)
     manager.sig_external_result.connect(lambda _result: connections_window.show())
     def _shared_message(value):
@@ -242,50 +236,6 @@ def main():
         except OSError:
             caption.hide()
     manager.sig_caption.connect(_caption)
-
-    def _dictation_ready(text,context):
-        from PyQt6.QtWidgets import QMessageBox
-        from tutor import is_sensitive_window
-        try:
-            current = foreground()
-            if current['hwnd'] != context.get('hwnd') or is_sensitive_window(current['title']):
-                raise ValueError("The destination changed or may be private")
-            import uiautomation as auto
-            control = auto.GetFocusedControl()
-            if control is None or control.GetPropertyValue(30019):
-                raise ValueError("The focused field is protected")
-            if control.ControlTypeName not in {'EditControl','DocumentControl'}:
-                raise ValueError("No editable field is focused")
-            from pynput.keyboard import Controller
-            Controller().type(text)
-        except Exception as exc:
-            box = QMessageBox(panel)
-            box.setWindowTitle("Dictation ready")
-            box.setText(f"{exc}. Your transcript is below; it was not inserted.")
-            box.setDetailedText(text)
-            copy = box.addButton("Copy transcript",QMessageBox.ButtonRole.ActionRole)
-            box.addButton(QMessageBox.StandardButton.Close)
-            box.exec()
-            if box.clickedButton() is copy:
-                app.clipboard().setText(text)
-    manager.sig_dictation_ready.connect(_dictation_ready)
-
-    def _review_drive(value):
-        from drive import validate_plan, describe
-        from PyQt6.QtWidgets import QMessageBox
-        context = dict(getattr(manager, "_drive_context", {}))
-        approved = QMessageBox.question(panel, "Clicky Drive — review actions", describe(validate_plan(value)),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
-        if approved:
-            try:
-                restore(context)
-            except (OSError, KeyError) as exc:
-                approved = False
-                tray.show_notification("Drive did not start", str(exc))
-        manager.approve_drive(approved)
-    manager.sig_drive_request.connect(_review_drive)
-    manager.sig_drive_progress.connect(lambda message: tray.show_notification("Clicky Drive", message))
 
     # ── Wire signals ──────────────────────────────────────────────────────────
 
@@ -394,26 +344,6 @@ def main():
     _record_timer = QTimer(app)
     _record_timer.timeout.connect(_record_overlay)
     _record_timer.start(125)
-
-    # Workflow capture
-    def _wf_start():
-        ok = manager.workflow_start()
-        tray.show_notification(
-            "Workflow Capture",
-            "Recording your clicks + keys. Stop from tray when done."
-            if ok else "Install pynput: pip install pynput"
-        )
-    def _wf_stop():
-        summary = manager.workflow_stop()
-        if summary:
-            tray.show_notification(
-                "Workflow Captured",
-                "Sent to Clicky as context. Ask: 'what did I just do?'"
-            )
-            # Stash as an attached doc so the next question sees it
-            manager._attached_docs.append(("recorded_workflow.txt", summary))
-    tray.on_workflow_start.connect(_wf_start)
-    tray.on_workflow_stop.connect(_wf_stop)
 
     # Live collab
     tray.on_collab_start.connect(manager.collab_start_host)
@@ -617,8 +547,7 @@ def main():
         _shortcuts.clear()
         if _text_shortcut[0] is not None:
             keyboard.remove_hotkey(_text_shortcut[0])
-        for on_press,on_release,key in ((manager.on_hotkey_press,manager.on_hotkey_release,cfg.hotkey),
-                                        (manager.begin_dictation,manager.on_hotkey_release,setting('dictation_hotkey','ctrl+alt+d'))):
+        for on_press,on_release,key in ((manager.on_hotkey_press,manager.on_hotkey_release,cfg.hotkey),):
             shortcut = GlobalHotkeyMonitor(on_press=on_press,on_release=on_release,hotkey=key)
             shortcut.start()
             _shortcuts.append(shortcut)
